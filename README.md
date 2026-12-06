@@ -170,3 +170,34 @@ rm -rf ~/claude-workspace
 ## License
 
 MIT
+
+---
+
+## Omarchy on a Raspberry Pi 4
+
+An alternative to Raspberry Pi OS: [Omarchy](https://omarchy.org) (Arch Linux with the
+Hyprland desktop) on a Pi 4 Model B, booting straight from the SD card, with Ollama
+running a 1B local model and VS Code added after the install.
+
+A Pi 4 cannot boot Omarchy's ARM installer directly, so the SD card gets the Pi 4 UEFI
+firmware and the installer goes on a USB stick. A Windows script prepares both.
+
+| Step | Where | What |
+|------|-------|------|
+| 1 | Windows | Download and verify the Omarchy 4.6.0 ARM ISO and the pftf/RPi4 v1.53 firmware |
+| 2 | Windows | Back up the USB stick (`omarchy-pi4/verify_backup.py` checks every file) |
+| 3 | Windows | Double click `omarchy-pi4/Write-OmarchyCard.bat` (prepares card and stick) |
+| 4 | Pi | Firmware menu: Devicetree mode, RAM limit off, boot the stick |
+| 5 | Pi | Omarchy installer: **Free space install** onto the SD card |
+| 6 | Pi | `sudo mount /dev/mmcblk0p1 /mnt && bash /mnt/omarchy_pi_setup.sh` (Ollama, `llama3.2:1b`, VS Code) |
+
+Full walkthrough, app compatibility table and sources: [`omarchy-pi4/GUIDE.md`](omarchy-pi4/GUIDE.md).
+
+```
+omarchy-pi4/
+├── GUIDE.md                # Step by step guide and what runs on a Pi 4
+├── Write-OmarchyCard.bat   # Double click: asks for Administrator, runs the .ps1
+├── Write-OmarchyCard.ps1   # Prepares the SD card (firmware) and USB stick (installer)
+├── omarchy_pi_setup.sh     # Run once on the Pi: Ollama, a 1B model, VS Code
+└── verify_backup.py        # Hash checks a backup before a drive is erased
+```

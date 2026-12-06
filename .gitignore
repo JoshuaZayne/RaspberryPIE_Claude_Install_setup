@@ -14,3 +14,7 @@ Thumbs.db
 
 # Workspace user files
 workspace/
+
+# Omarchy Pi 4 prepare logs and local downloads
+omarchy-pi4/*.log
+omarchy-pi4/downloads/
