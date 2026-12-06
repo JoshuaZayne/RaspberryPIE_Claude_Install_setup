@@ -529,15 +529,26 @@ function Invoke-DiskpartScript {
         Used for the one thing PowerShell's storage commands cannot do: set
         an MBR partition's type byte to 0xEF (EFI), which the Pi 4 UEFI
         firmware's instructions require for booting.
+
+        Runs through Invoke-ProgramWithTimeLimit, which reads the exit code
+        from the process it started itself. The 2026-12-06 03:32 run used
+        Start-Process -PassThru with a timed WaitForExit, which in Windows
+        PowerShell 5.1 often returns an EMPTY exit code: diskpart had printed
+        "DiskPart successfully set the partition ID." yet the check "empty is
+        not 0" failed the step. The caller also re-reads the partition type
+        afterward, so success is proven by the disk itself, not only by the
+        exit code.
     #>
     param([string[]]$Commands)
     $scriptFile = Join-Path $LogFolder "omarchy_diskpart_$Timestamp.txt"
     Set-Content -Path $scriptFile -Value $Commands -Encoding ASCII
     Write-RunCommand ("diskpart /s with: " + ($Commands -join ' ; '))
-    $process = Start-Process -FilePath diskpart.exe -ArgumentList "/s `"$scriptFile`"" -NoNewWindow -PassThru -RedirectStandardOutput "$scriptFile.out"
-    if (-not $process.WaitForExit(120000)) { $process.Kill(); throw 'diskpart took over two minutes and was stopped.' }
-    Write-LogBlock (Get-Content "$scriptFile.out" | ForEach-Object { "diskpart: $_" })
-    if ($process.ExitCode -ne 0) { throw "diskpart failed with exit code $($process.ExitCode)." }
+    $result = Invoke-ProgramWithTimeLimit -FilePath 'diskpart.exe' -Arguments "/s `"$scriptFile`"" -TimeLimitSeconds 120
+    Set-Content -Path "$scriptFile.out" -Value $result.Output -Encoding UTF8
+    Write-LogBlock (($result.Output -split "`r?`n") | ForEach-Object { "diskpart: $_" })
+    if ($result.Error.Trim()) { Write-LogBlock (($result.Error -split "`r?`n") | ForEach-Object { "diskpart error output: $_" }) }
+    Write-LogLine "  diskpart exit code: $($result.ExitCode)"
+    if ($result.ExitCode -ne 0) { throw "diskpart failed with exit code $($result.ExitCode)." }
 }
 
 
