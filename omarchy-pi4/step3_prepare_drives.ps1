@@ -1,14 +1,19 @@
 <#
 .SYNOPSIS
-    Prepares the two drives a Raspberry Pi 4 needs to install Omarchy:
+    Step 3: prepares the drives a Raspberry Pi 4 needs to install Omarchy.
+    Choose what to prepare with -Part:
+
+      Card   (step3a_prepare_sd_card.bat)       the SD card only
+      Stick  (step3b_prepare_usb_installer.bat) the USB stick only
+      Both   (step3_prepare_drives.bat)         both, the default
 
       A. The SD card (in a USB card reader): erased, given one small FAT32
-         partition holding the Raspberry Pi 4 UEFI firmware (pftf/RPi4
-         v1.53) and the first boot setup script, and the rest left EMPTY for
-         Omarchy's "free space" install to fill.
+         partition holding the Raspberry Pi 4 UEFI firmware (pftf/RPi4) and
+         the step 6 setup script, and the rest left EMPTY for Omarchy's
+         "free space" install to fill.
 
-      B. The USB stick: erased and given the Omarchy 4.6.0 ARM installer
-         image, byte for byte, then read back to verify.
+      B. The USB stick: erased and given the Omarchy ARM installer image,
+         byte for byte, then read back to verify.
 
 .DESCRIPTION
     Why two drives: a Pi 4 cannot boot Omarchy's installer image directly.
@@ -17,8 +22,12 @@
     boot the Omarchy installer from the USB stick, and later boot Omarchy
     itself from the card.
 
-    Must run as Administrator (raw disk writes need it). Start it with
-    step3_prepare_drives.bat, which asks for elevation by itself.
+    Which versions: the ones step 1 downloaded and verified, read from
+    downloads\manifest.json. Without a manifest, the built in Omarchy 4.6.0
+    and firmware v1.53 values (verified on 2026-12-06) are used.
+
+    Must run as Administrator (raw disk writes need it). Start it with one
+    of the three .bat files, which ask for elevation by themselves.
 
     Safety rules this script follows:
       1. Each drive is found by its exact Windows device ID AND exact size in
@@ -28,28 +37,33 @@
       3. The stick is only erased if the hash verified backup of it reported
          zero problems (unless -SkipStickBackupCheck is given).
       4. The installer image and the firmware zip are checked against their
-         published SHA-256 values before anything is written.
+         verified SHA-256 values before anything is written.
       5. Everything written is read back and compared.
       6. Every step is time limited and the run never asks a question;
          double clicking the .bat file is the go ahead.
+      7. A drive this run does not prepare is never looked up or touched.
 
-    Logging: every run writes logs\omarchy_pi_prepare_<date>_<time>.log, in
-    the logs folder beside this script (diskpart's commands and output go
-    there too). It records numbered steps and their timings, the full disk
-    layout before and after each change, every storage command before it runs, each
-    firmware file with its size and hash, write and read speeds with time
-    remaining, full error details (type, script line, stack, inner errors),
-    and a closing summary of the exact state each drive was left in.
+    Logging (shared_functions.ps1): every run writes, in the logs folder
+    beside this script, step3_prepare_<part>_<date>_<time>.log with numbered
+    steps (always 1 to 9; steps for the other drive are logged as skipped)
+    and their timings, the full disk layout before and after each change,
+    every command before it runs, each firmware file with its size and hash,
+    write and read speeds with time remaining, full error details, and a
+    closing summary of the exact state each drive was left in; plus a
+    .terminal.log word for word copy of the window and a .code snapshot of
+    every step script with a diff against the previous step 3 run.
 
     History:
-      2026-12-06 03:06: the first run stopped with "The disk has already been
-      initialized": Clear-Disk had removed the card's partitions but kept its
-      MBR table, and the script then tried to initialize it again. The card
-      step now re-reads the disk after erasing and handles RAW, MBR and GPT.
-      The stick step no longer depends on taking a removable disk offline
-      (Windows often refuses); it writes the image's first 4 MiB LAST, so the
-      stick carries no partition table Windows could mount until every other
-      byte is in place.
+      2026-12-06 03:06: Clear-Disk kept the card's MBR table and the old
+      code then failed "The disk has already been initialized". Fixed by
+      Clear-DiskToEmptyMbr, which re-reads the disk and handles RAW, MBR and
+      GPT. The stick write writes the image's first 4 MiB LAST, so Windows
+      has no partition table to mount until every other byte is in place.
+      2026-12-06 03:19: creating the drive root G:\ as a folder failed;
+      parent folders are now only created when missing.
+      2026-12-06 03:32: diskpart's exit code came back empty; diskpart now
+      runs through Invoke-ProgramWithTimeLimit.
+      2026-12-06 03:36: first fully successful run (card and stick).
 #>
 
 <#
@@ -60,6 +74,9 @@
     and pass a distinctive piece of the UniqueId plus the exact Size.
 #>
 param(
+    # What to prepare: Card, Stick or Both.
+    [ValidateSet('Card', 'Stick', 'Both')]
+    [string]$Part = 'Both',
     # A piece of the SD card's Windows UniqueId (here: the reader's "&1" slot).
     [string]$CardUniqueIdFragment = '000000001532&1',
     # The SD card's exact size in bytes.
@@ -75,138 +92,85 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$RunName = "step3_prepare_$($Part.ToLower())"
+$ScriptPathForLog = $PSCommandPath
+$TotalSteps = 9
+$WholeRunTimeLimit = [TimeSpan]::FromMinutes(60)
+. (Join-Path $PSScriptRoot 'shared_functions.ps1')
 
+$DoCard = $Part -in @('Card', 'Both')
+$DoStick = $Part -in @('Stick', 'Both')
 
-function Find-ExistingPath {
-    <#
-    .SYNOPSIS
-        Returns the first candidate path that exists, or the first candidate
-        if none do (so the later "Missing file" message names a real place).
-
-    .DESCRIPTION
-        The same script runs from the desktop, the laptop or the repo copy on
-        a USB drive, and the downloads may sit in a different folder on each.
-        Looping over candidates keeps every known location instead of
-        replacing one hardcoded path with another.
-    #>
-    param([string[]]$Candidates)
-    foreach ($candidate in $Candidates) { if ($candidate -and (Test-Path $candidate)) { return $candidate } }
-    return $Candidates[0]
+# ---------------------------------------------------------------------------
+# Which files to write: from step 1's manifest when there is one, otherwise
+# the built in values verified on 2026-12-06.
+# ---------------------------------------------------------------------------
+$ManifestPath = Join-Path $PSScriptRoot 'downloads\manifest.json'
+if (Test-Path -LiteralPath $ManifestPath) {
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $VersionSource = "step 1 manifest ($ManifestPath, made $($manifest.created))"
+    $OmarchyVersion = $manifest.omarchy.version
+    $IsoPath = $manifest.omarchy.iso_path
+    $ExpectedIsoSha256 = "$($manifest.omarchy.iso_sha256)".ToUpper()
+    $FirmwareVersion = $manifest.firmware.version
+    $FirmwareZipPath = $manifest.firmware.zip_path
+    $ExpectedFirmwareZipSha256 = "$($manifest.firmware.zip_sha256)".ToUpper()
+} else {
+    $VersionSource = 'built in values (no step 1 manifest yet; run step1_download_and_verify.bat to get the newest)'
+    $OmarchyVersion = '4.6.0'
+    # Original desktop path: C:\Users\ohjos\Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso
+    $IsoPath = Find-ExistingPath @(
+        'C:\Users\ohjos\Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso',
+        (Join-Path $env:USERPROFILE 'Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso'),
+        (Join-Path $PSScriptRoot 'downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso'))
+    $ExpectedIsoSha256 = 'C0A0414DC6F56CD7C2E05F7FAC3EAB8D60CFDB3282F2E184374417527E999272'
+    $FirmwareVersion = 'v1.53'
+    # Original desktop path: C:\Users\ohjos\Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip
+    $FirmwareZipPath = Find-ExistingPath @(
+        'C:\Users\ohjos\Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip',
+        (Join-Path $env:USERPROFILE 'Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip'),
+        (Join-Path $PSScriptRoot 'downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip'))
+    $ExpectedFirmwareZipSha256 = 'CA9973E2A7A546B3DF871CFB7382E656829114B6DFA424F40DC67CC90A217D88'
 }
-
-# ---------------------------------------------------------------------------
-# Fixed facts about this job, written out in full on purpose: changing any of
-# these changes what gets written.
-# ---------------------------------------------------------------------------
-
-# The Omarchy installer image, from https://iso.omarchy.org/ (GPG signature
-# and SHA-256 both checked on 2026-12-06).
-# Original desktop path: C:\Users\ohjos\Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso
-$IsoPath = Find-ExistingPath @(
-    'C:\Users\ohjos\Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso',
-    (Join-Path $env:USERPROFILE 'Downloads\omarchy-4.6.0-aarch64\omarchy-4.6.0-aarch64.iso'),
-    (Join-Path $PSScriptRoot 'downloads\omarchy-4.6.0-aarch64.iso')
-)
-$ExpectedIsoSha256 = 'C0A0414DC6F56CD7C2E05F7FAC3EAB8D60CFDB3282F2E184374417527E999272'
-
-# The Pi 4 UEFI firmware, from https://github.com/pftf/RPi4/releases/tag/v1.53
-# Original desktop path: C:\Users\ohjos\Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip
-$FirmwareZipPath = Find-ExistingPath @(
-    'C:\Users\ohjos\Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip',
-    (Join-Path $env:USERPROFILE 'Downloads\RPi4_UEFI_Firmware_v1.53\RPi4_UEFI_Firmware_v1.53.zip'),
-    (Join-Path $PSScriptRoot 'downloads\RPi4_UEFI_Firmware_v1.53.zip')
-)
-$ExpectedFirmwareZipSha256 = 'CA9973E2A7A546B3DF871CFB7382E656829114B6DFA424F40DC67CC90A217D88'
 
 # The first boot setup script (Ollama, a 1B model, VS Code), copied onto the
 # card's firmware partition so the Pi can reach it after Omarchy installs.
 $SetupScriptPath = Join-Path $PSScriptRoot 'step6_pi_setup.sh'
 
-# Firmware partition size. The firmware is about 6 MB; 512 MB leaves room
+# Firmware partition size. The firmware is about 7 MB; 512 MB leaves room
 # and matches what Raspberry Pi OS uses for its own boot partition.
 $FirmwarePartitionSizeBytes = 512MB
-
 $ChunkSizeBytes = 4MB
-$WholeRunTimeLimit = [TimeSpan]::FromMinutes(60)
-$TotalSteps = 9
-
-$Timestamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
-# Every log goes in its own folder, omarchy-pi4\logs, created if missing.
-$LogFolder = Join-Path $PSScriptRoot 'logs'
-New-Item -ItemType Directory -Force $LogFolder | Out-Null
-$LogPath = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.log"
-
-# A second log that is a word for word copy of everything the window shows,
-# including any PowerShell error or warning text that does not pass through
-# Write-LogLine. PowerShell's transcript feature writes it as the run goes.
-$TerminalLogPath = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.terminal.log"
-$TranscriptStarted = $false
-try { Start-Transcript -Path $TerminalLogPath -IncludeInvocationHeader | Out-Null; $TranscriptStarted = $true }
-catch { Write-Host "Note: could not start the terminal transcript: $($_.Exception.Message)" }
-$RunClock = [Diagnostics.Stopwatch]::StartNew()
 
 # What each drive looks like right now, in plain words. Updated as the run
-# goes, and printed in the closing summary whether the run worked or not, so
-# the log always says exactly what was and was not changed.
-$script:CardState = 'not touched'
-$script:StickState = 'not touched'
-$script:CurrentStep = 'starting'
-$script:StepClock = $null
+# goes, and printed in the closing summary whether the run worked or not.
+$script:CardState = if ($DoCard) { 'not touched' } else { 'not part of this run (not touched)' }
+$script:StickState = if ($DoStick) { 'not touched' } else { 'not part of this run (not touched)' }
 
 
-# ===========================================================================
-# Logging helpers
-# ===========================================================================
-
-function Write-LogLine {
+function Write-RunHeader {
     <#
     .SYNOPSIS
-        Prints one time stamped line to the window and appends it to the log
-        file, so the run can be checked afterward even if the window closed.
+        Logs the run's environment, what this run prepares, where the
+        versions come from, every input file with its size and date, the
+        parameters, and the code snapshot with its diff.
     #>
-    param([string]$Message, [ConsoleColor]$Color = [ConsoleColor]::Gray)
-    $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
-    Write-Host $line -ForegroundColor $Color
-    Add-Content -Path $LogPath -Value $line -Encoding UTF8
-}
-
-
-function Write-LogBlock {
-    <#
-    .SYNOPSIS
-        Writes several lines indented under the previous log line, for
-        tables such as a disk's partition list.
-    #>
-    param([string[]]$Lines)
-    foreach ($line in @($Lines)) { if ("$line".Trim()) { Write-LogLine "    $line" -Color DarkGray } }
-}
-
-
-function Start-LogStep {
-    <#
-    .SYNOPSIS
-        Marks the start of a numbered step ("STEP 3 of 9: ..."), closing the
-        previous one with its duration.
-    #>
-    param([int]$Number, [string]$Title)
-    if ($script:StepClock) {
-        Write-LogLine ("    (step took {0:N1} s)" -f $script:StepClock.Elapsed.TotalSeconds) -Color DarkGray
+    Write-RunEnvironment -Title "Omarchy Pi 4 step 3: prepare drives (part: $Part)"
+    Write-LogLine "  Prepares: $(if ($DoCard) { 'SD card' })$(if ($DoCard -and $DoStick) { ' and ' })$(if ($DoStick) { 'USB stick' })"
+    Write-LogLine "  Versions from: $VersionSource"
+    Write-LogLine "  Omarchy $OmarchyVersion, firmware $FirmwareVersion"
+    Write-LogLine '  Inputs:'
+    foreach ($inputPath in @($IsoPath, $FirmwareZipPath, $SetupScriptPath, $StickBackupReportPath)) {
+        if ($inputPath -and (Test-Path -LiteralPath $inputPath)) {
+            $item = Get-Item -LiteralPath $inputPath
+            Write-LogBlock @(("{0}  ({1:N0} bytes, modified {2:yyyy-MM-dd HH:mm:ss})" -f $item.FullName, $item.Length, $item.LastWriteTime))
+        } else {
+            Write-LogBlock @("$inputPath  (NOT FOUND)")
+        }
     }
-    $script:CurrentStep = "STEP $Number of $TotalSteps`: $Title"
-    $script:StepClock = [Diagnostics.Stopwatch]::StartNew()
-    Write-LogLine ''
-    Write-LogLine $script:CurrentStep -Color Cyan
-}
-
-
-function Write-RunCommand {
-    <#
-    .SYNOPSIS
-        Logs a storage command BEFORE it runs, so a failure always shows the
-        exact command that was being attempted.
-    #>
-    param([string]$CommandText)
-    Write-LogLine "  RUN: $CommandText" -Color Yellow
+    Write-LogLine ("  Parameters: part {0}; card id '{1}' size {2:N0}; stick id '{3}' size {4:N0}; skip backup check {5}" -f `
+        $Part, $CardUniqueIdFragment, $CardSizeBytes, $StickUniqueIdFragment, $StickSizeBytes, [bool]$SkipStickBackupCheck)
+    Save-CodeSnapshot -PreviousRunPatterns @('step3_prepare_*.code', 'omarchy_pi_prepare_*.code')
 }
 
 
@@ -219,7 +183,8 @@ function Write-DiskSnapshot {
     .DESCRIPTION
         Written before and after every change to a disk, so the log shows
         exactly what each command did, and where things stood if a step
-        failed halfway.
+        failed halfway. A partition without a drive letter is shown as
+        "none" (Windows reports its letter as a NUL character).
     #>
     param([int]$DiskNumber, [string]$Moment)
     try {
@@ -231,268 +196,18 @@ function Write-DiskSnapshot {
         if ($partitions.Count -eq 0) { Write-LogBlock @('(no partitions)'); return }
         foreach ($partition in $partitions) {
             $typeText = if ($disk.PartitionStyle -eq 'GPT') { "GPT type $($partition.GptType)" } else { 'MBR type 0x{0:X2}' -f [int]$partition.MbrType }
+            $letterText = if ($partition.DriveLetter -and [int][char]$partition.DriveLetter -ne 0) { "$($partition.DriveLetter):" } else { 'none' }
             $volumeText = ''
             try {
                 $volume = $partition | Get-Volume -ErrorAction Stop
                 $volumeText = (", volume {0} '{1}' {2:N2} GB free of {3:N2} GB" -f $volume.FileSystem, $volume.FileSystemLabel, ($volume.SizeRemaining / 1GB), ($volume.Size / 1GB))
             } catch { $volumeText = ', no readable volume' }
-            Write-LogBlock @(("partition {0}: letter '{1}', start {2:N0} bytes, size {3:N2} GB, {4}, active {5}{6}" -f `
-                $partition.PartitionNumber, $partition.DriveLetter, $partition.Offset, ($partition.Size / 1GB), $typeText, $partition.IsActive, $volumeText))
+            Write-LogBlock @(("partition {0}: letter {1}, start {2:N0} bytes, size {3:N2} GB, {4}, active {5}{6}" -f `
+                $partition.PartitionNumber, $letterText, $partition.Offset, ($partition.Size / 1GB), $typeText, $partition.IsActive, $volumeText))
         }
     } catch {
         Write-LogLine "  Disk $DiskNumber $Moment`: could not read its layout ($($_.Exception.Message))" -Color DarkYellow
     }
-}
-
-
-function Write-ErrorDetail {
-    <#
-    .SYNOPSIS
-        Logs everything known about a failure: the step it happened in, the
-        message, the exception type and every inner exception, the error id,
-        the script line and its text, and the PowerShell call stack.
-    #>
-    param($ErrorRecord)
-    Write-LogLine ''
-    Write-LogLine "ERROR in $($script:CurrentStep)" -Color Red
-    Write-LogLine "  Message: $("$($ErrorRecord.Exception.Message)".Trim())" -Color Red
-    $exception = $ErrorRecord.Exception
-    $depth = 0
-    while ($exception) {
-        Write-LogLine ("  Exception{0}: {1}" -f $(if ($depth) { " (inner $depth)" } else { '' }), $exception.GetType().FullName) -Color Red
-        if ($depth -gt 0) { Write-LogLine "    $("$($exception.Message)".Trim())" -Color Red }
-        if ($exception.PSObject.Properties['HResult']) { Write-LogLine ('    HResult: 0x{0:X8}' -f $exception.HResult) -Color DarkRed }
-        $exception = $exception.InnerException
-        $depth++
-    }
-    Write-LogLine "  Category: $($ErrorRecord.CategoryInfo)" -Color DarkRed
-    Write-LogLine "  Error id: $($ErrorRecord.FullyQualifiedErrorId)" -Color DarkRed
-    if ($ErrorRecord.InvocationInfo) {
-        Write-LogLine ("  Script line {0}: {1}" -f $ErrorRecord.InvocationInfo.ScriptLineNumber, "$($ErrorRecord.InvocationInfo.Line)".Trim()) -Color DarkRed
-    }
-    if ($ErrorRecord.ScriptStackTrace) {
-        Write-LogLine '  Call stack:' -Color DarkRed
-        Write-LogBlock ($ErrorRecord.ScriptStackTrace -split "`r?`n")
-    }
-}
-
-
-function Write-RunHeader {
-    <#
-    .SYNOPSIS
-        Logs who, where and with what this run happened: machine, Windows and
-        PowerShell versions, account, script location and its git commit, and
-        every input file with its size and date.
-    #>
-    Write-LogLine "Omarchy Pi 4 drive preparation, run $Timestamp"
-    Write-LogLine "  Log file: $LogPath"
-    Write-LogLine ("  Terminal copy: {0}" -f $(if ($TranscriptStarted) { $TerminalLogPath } else { 'NOT recording (transcript failed to start)' }))
-    Write-LogLine "  Script: $PSCommandPath"
-    $gitResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "-C `"$PSScriptRoot`" log -1 --format=%h_%cd --date=iso" -TimeLimitSeconds 10
-    $commitText = if ($gitResult.ExitCode -eq 0 -and $gitResult.Output.Trim()) { $gitResult.Output.Trim() } else { 'unknown (not in a git checkout, or git not found)' }
-    Write-LogLine "  Script git commit: $commitText"
-    Write-LogLine ("  Machine: {0}, Windows {1}, PowerShell {2}" -f $env:COMPUTERNAME, [Environment]::OSVersion.Version, $PSVersionTable.PSVersion)
-    Write-LogLine ("  Account: {0}\{1}" -f $env:USERDOMAIN, $env:USERNAME)
-    Write-LogLine '  Inputs:'
-    foreach ($inputPath in @($IsoPath, $FirmwareZipPath, $SetupScriptPath, $StickBackupReportPath)) {
-        if ($inputPath -and (Test-Path $inputPath)) {
-            $item = Get-Item $inputPath
-            Write-LogBlock @(("{0}  ({1:N0} bytes, modified {2:yyyy-MM-dd HH:mm:ss})" -f $item.FullName, $item.Length, $item.LastWriteTime))
-        } else {
-            Write-LogBlock @("$inputPath  (NOT FOUND)")
-        }
-    }
-    Write-LogLine ("  Parameters: card id '{0}' size {1:N0}; stick id '{2}' size {3:N0}; skip backup check {4}" -f `
-        $CardUniqueIdFragment, $CardSizeBytes, $StickUniqueIdFragment, $StickSizeBytes, [bool]$SkipStickBackupCheck)
-    Save-CodeSnapshot
-}
-
-
-function Invoke-ProgramWithTimeLimit {
-    <#
-    .SYNOPSIS
-        Runs a program with a hard time limit and returns its standard output,
-        standard error and exit code, without letting either reach the window.
-
-    .DESCRIPTION
-        Both output streams are read in the background while the program
-        runs, so a program printing a lot (such as a long git diff) can never
-        fill its pipe and hang. A program still running at the limit is
-        stopped. Exit code -1 means it could not start or was stopped.
-    #>
-    param([string]$FilePath, [string]$Arguments, [int]$TimeLimitSeconds = 20)
-    $result = @{ Output = ''; Error = ''; ExitCode = -1 }
-    try {
-        $process = New-Object Diagnostics.Process
-        $process.StartInfo.FileName = $FilePath
-        $process.StartInfo.Arguments = $Arguments
-        $process.StartInfo.UseShellExecute = $false
-        $process.StartInfo.RedirectStandardOutput = $true
-        $process.StartInfo.RedirectStandardError = $true
-        $process.StartInfo.CreateNoWindow = $true
-        [void]$process.Start()
-        $outputTask = $process.StandardOutput.ReadToEndAsync()
-        $errorTask = $process.StandardError.ReadToEndAsync()
-        if ($process.WaitForExit($TimeLimitSeconds * 1000)) {
-            $result.Output = $outputTask.Result
-            $result.Error = $errorTask.Result
-            $result.ExitCode = $process.ExitCode
-        } else {
-            $process.Kill()
-            $result.Error = "stopped after $TimeLimitSeconds seconds"
-        }
-    } catch { $result.Error = $_.Exception.Message }
-    return $result
-}
-
-
-function Save-CodeSnapshot {
-    <#
-    .SYNOPSIS
-        Saves an exact copy of every step script beside this run's log and
-        logs what changed in the code since the previous run.
-
-    .DESCRIPTION
-        Each run gets a folder logs\omarchy_pi_prepare_<date>_<time>.code
-        holding the .ps1, .bat, .sh and .py exactly as they were when the run
-        started. The log then shows:
-          1. each file's size and SHA-256, so two runs can be compared at a
-             glance;
-          2. any uncommitted git changes in the step scripts (git status);
-          3. a line by line diff of every file that differs from the copy
-             saved by the previous run, so the log records what was changed
-             between one attempt and the next.
-    #>
-    $codeFileNames = @('step3_prepare_drives.ps1', 'step3_prepare_drives.bat', 'step6_pi_setup.sh', 'step2_verify_backup.py')
-    $snapshotFolder = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.code"
-    New-Item -ItemType Directory -Force $snapshotFolder | Out-Null
-    Write-LogLine "  Code snapshot: $snapshotFolder"
-    foreach ($fileName in $codeFileNames) {
-        $sourcePath = Join-Path $PSScriptRoot $fileName
-        if (-not (Test-Path -LiteralPath $sourcePath)) { Write-LogBlock @("$fileName  (NOT FOUND)"); continue }
-        Copy-Item -LiteralPath $sourcePath -Destination $snapshotFolder -Force
-        $item = Get-Item -LiteralPath $sourcePath
-        $hash = (Get-FileSha256 -Path $sourcePath)
-        Write-LogBlock @(("{0,-26} {1,8:N0} bytes  sha256 {2}" -f $fileName, $item.Length, $hash))
-    }
-
-    $statusResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "-C `"$PSScriptRoot`" status --porcelain -- ." -TimeLimitSeconds 15
-    if ($statusResult.ExitCode -eq 0) {
-        $changedLines = @($statusResult.Output -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch 'logs/' })
-        if ($changedLines.Count -eq 0) { Write-LogLine '  Git: step scripts match the commit above (no uncommitted changes).' }
-        else { Write-LogLine '  Git: uncommitted changes in this folder:'; Write-LogBlock $changedLines }
-    } else {
-        Write-LogLine "  Git: status not available ($($statusResult.Error.Trim()))"
-    }
-
-    # The newest earlier snapshot folder is the previous run's code.
-    $previousFolder = Get-ChildItem -LiteralPath $LogFolder -Directory -Filter 'omarchy_pi_prepare_*.code' |
-        Where-Object { $_.FullName -ne $snapshotFolder } | Sort-Object Name | Select-Object -Last 1
-    if (-not $previousFolder) { Write-LogLine '  Code changes since previous run: none to compare (first run with a code snapshot).'; return }
-    Write-LogLine "  Code changes since previous run ($($previousFolder.Name)):"
-    $anyChange = $false
-    foreach ($fileName in $codeFileNames) {
-        $oldPath = Join-Path $previousFolder.FullName $fileName
-        $newPath = Join-Path $snapshotFolder $fileName
-        if (-not (Test-Path -LiteralPath $newPath)) { continue }
-        if (-not (Test-Path -LiteralPath $oldPath)) { Write-LogBlock @("$fileName  (new since the previous run)"); $anyChange = $true; continue }
-        if ((Get-FileSha256 -Path $oldPath) -eq (Get-FileSha256 -Path $newPath)) { continue }
-        $anyChange = $true
-        $diffResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "diff --no-index --no-color -U2 `"$oldPath`" `"$newPath`"" -TimeLimitSeconds 20
-        if ($diffResult.Output) {
-            Write-LogLine "    ---- $fileName changed:"
-            foreach ($diffLine in ($diffResult.Output -split "`r?`n")) { Write-LogLine "    | $diffLine" -Color DarkGray }
-        } else {
-            Write-LogBlock @("$fileName changed (git diff unavailable: $($diffResult.Error.Trim())); compare the two .code folders")
-        }
-    }
-    if (-not $anyChange) { Write-LogBlock @('no code changes') }
-}
-
-
-# ===========================================================================
-# Work helpers
-# ===========================================================================
-
-function Assert-WithinTimeLimit {
-    <#
-    .SYNOPSIS
-        Throws once the whole run passes its time limit, so a stuck card
-        reader ends the script instead of leaving it waiting forever.
-    #>
-    if ($RunClock.Elapsed -gt $WholeRunTimeLimit) {
-        throw "Stopped: the run passed its $($WholeRunTimeLimit.TotalMinutes) minute limit."
-    }
-}
-
-
-function Get-StreamSha256 {
-    <#
-    .SYNOPSIS
-        Hashes exactly LengthBytes bytes from the start of an open stream,
-        logging progress every 10 percent when a label is given.
-
-    .DESCRIPTION
-        Reading a fixed length matters when hashing a disk after writing an
-        image to it: the disk is larger than the image, and only the written
-        span should match.
-    #>
-    param([IO.Stream]$Stream, [long]$LengthBytes, [string]$ProgressLabel = '')
-    $hasher = [Security.Cryptography.SHA256]::Create()
-    $buffer = New-Object byte[] $ChunkSizeBytes
-    $remaining = $LengthBytes
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $nextReportPercent = 10
-    while ($remaining -gt 0) {
-        Assert-WithinTimeLimit
-        $want = [int][Math]::Min([long]$buffer.Length, $remaining)
-        $got = $Stream.Read($buffer, 0, $want)
-        if ($got -le 0) { throw "Stream ended with $remaining bytes still expected." }
-        [void]$hasher.TransformBlock($buffer, 0, $got, $null, 0)
-        $remaining -= $got
-        if ($ProgressLabel) {
-            $done = $LengthBytes - $remaining
-            $percent = 100.0 * $done / $LengthBytes
-            if ($percent -ge $nextReportPercent) {
-                Write-ProgressLine -Label $ProgressLabel -DoneBytes $done -TotalBytes $LengthBytes -Clock $clock
-                $nextReportPercent += 10
-            }
-        }
-    }
-    [void]$hasher.TransformFinalBlock($buffer, 0, 0)
-    return ([BitConverter]::ToString($hasher.Hash) -replace '-', '')
-}
-
-
-function Get-FileSha256 {
-    <#
-    .SYNOPSIS
-        Returns a file's SHA-256 as upper case hex, using .NET directly.
-
-    .DESCRIPTION
-        Used instead of Get-FileHash so the script needs no particular
-        PowerShell module to be loadable (a Windows PowerShell started from
-        PowerShell 7 can fail to find Get-FileHash).
-    #>
-    param([string]$Path)
-    $stream = [IO.File]::OpenRead($Path)
-    try { return Get-StreamSha256 -Stream $stream -LengthBytes $stream.Length } finally { $stream.Dispose() }
-}
-
-
-function Write-ProgressLine {
-    <#
-    .SYNOPSIS
-        Logs one progress line: percent, amount done, average speed, time
-        spent and estimated time left.
-    #>
-    param([string]$Label, [long]$DoneBytes, [long]$TotalBytes, [Diagnostics.Stopwatch]$Clock)
-    $seconds = [Math]::Max($Clock.Elapsed.TotalSeconds, 0.001)
-    $bytesPerSecond = $DoneBytes / $seconds
-    $secondsLeft = if ($bytesPerSecond -gt 0) { ($TotalBytes - $DoneBytes) / $bytesPerSecond } else { 0 }
-    Write-LogLine ("  {0} {1,3:N0}%  {2:N2} of {3:N2} GB  {4:N1} MB/s  elapsed {5:mm\:ss}  left about {6:mm\:ss}" -f `
-        $Label, (100.0 * $DoneBytes / $TotalBytes), ($DoneBytes / 1GB), ($TotalBytes / 1GB), ($bytesPerSecond / 1MB), `
-        $Clock.Elapsed, [TimeSpan]::FromSeconds($secondsLeft))
 }
 
 
@@ -540,13 +255,13 @@ function Invoke-DiskpartScript {
         exit code.
     #>
     param([string[]]$Commands)
-    $scriptFile = Join-Path $LogFolder "omarchy_diskpart_$Timestamp.txt"
+    $scriptFile = Join-Path $LogFolder "$($RunName)_$($Timestamp)_diskpart.txt"
     Set-Content -Path $scriptFile -Value $Commands -Encoding ASCII
     Write-RunCommand ("diskpart /s with: " + ($Commands -join ' ; '))
     $result = Invoke-ProgramWithTimeLimit -FilePath 'diskpart.exe' -Arguments "/s `"$scriptFile`"" -TimeLimitSeconds 120
     Set-Content -Path "$scriptFile.out" -Value $result.Output -Encoding UTF8
     Write-LogBlock (($result.Output -split "`r?`n") | ForEach-Object { "diskpart: $_" })
-    if ($result.Error.Trim()) { Write-LogBlock (($result.Error -split "`r?`n") | ForEach-Object { "diskpart error output: $_" }) }
+    if ("$($result.Error)".Trim()) { Write-LogBlock (($result.Error -split "`r?`n") | ForEach-Object { "diskpart error output: $_" }) }
     Write-LogLine "  diskpart exit code: $($result.ExitCode)"
     if ($result.ExitCode -ne 0) { throw "diskpart failed with exit code $($result.ExitCode)." }
 }
@@ -602,8 +317,9 @@ function Clear-DiskToEmptyMbr {
 function Initialize-FirmwareCard {
     <#
     .SYNOPSIS
-        Part A: erases the SD card and makes the Pi 4 UEFI firmware partition,
-        leaving the rest of the card unallocated for Omarchy.
+        Part A (steps 5 to 8): erases the SD card and makes the Pi 4 UEFI
+        firmware partition, leaving the rest of the card unallocated for
+        Omarchy.
     #>
     param($Disk)
     $diskNumber = $Disk.Number
@@ -620,7 +336,7 @@ function Initialize-FirmwareCard {
     $partition = New-Partition -DiskNumber $diskNumber -Size $FirmwarePartitionSizeBytes -MbrType FAT32 -IsActive -AssignDriveLetter
     Start-Sleep -Seconds 3
     $partition = Get-Partition -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber
-    if (-not $partition.DriveLetter -or $partition.DriveLetter -eq [char]0) {
+    if (-not $partition.DriveLetter -or [int][char]$partition.DriveLetter -eq 0) {
         Write-RunCommand "Add-PartitionAccessPath -DiskNumber $diskNumber -PartitionNumber $($partition.PartitionNumber) -AssignDriveLetter"
         Add-PartitionAccessPath -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber -AssignDriveLetter
         Start-Sleep -Seconds 2
@@ -632,7 +348,7 @@ function Initialize-FirmwareCard {
     $script:CardState = "firmware partition created and formatted at $driveRoot, firmware not copied yet"
     Write-DiskSnapshot -DiskNumber $diskNumber -Moment 'after format'
 
-    Start-LogStep 7 'SD card: unpack the UEFI firmware and setup script, verify every file'
+    Start-LogStep 7 "SD card: unpack the UEFI firmware $FirmwareVersion and setup script, verify every file"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($FirmwareZipPath)
     $fileCount = 0
@@ -651,7 +367,7 @@ function Initialize-FirmwareCard {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
             $entryStream = $entry.Open()
             try { $zipHash = Get-StreamSha256 -Stream $entryStream -LengthBytes $entry.Length } finally { $entryStream.Dispose() }
-            $cardHash = (Get-FileSha256 -Path $destination)
+            $cardHash = Get-FileSha256 -Path $destination
             if ($zipHash -ne $cardHash) { throw "Firmware file $($entry.FullName) did not copy correctly (zip $zipHash, card $cardHash)." }
             Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f $entry.FullName, $entry.Length, $cardHash.Substring(0, 16)))
             $fileCount++
@@ -659,10 +375,10 @@ function Initialize-FirmwareCard {
         }
     } finally { $zip.Dispose() }
     $setupDestination = Join-Path $driveRoot 'step6_pi_setup.sh'
-    Copy-Item -Path $SetupScriptPath -Destination $setupDestination -Force
-    $setupHash = (Get-FileSha256 -Path $SetupScriptPath)
+    Copy-Item -LiteralPath $SetupScriptPath -Destination $setupDestination -Force
+    $setupHash = Get-FileSha256 -Path $SetupScriptPath
     if ($setupHash -ne (Get-FileSha256 -Path $setupDestination)) { throw 'Setup script did not copy correctly.' }
-    Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f 'step6_pi_setup.sh', (Get-Item $setupDestination).Length, $setupHash.Substring(0, 16)))
+    Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f 'step6_pi_setup.sh', (Get-Item -LiteralPath $setupDestination).Length, $setupHash.Substring(0, 16)))
     Write-LogLine ("  Card: {0} firmware files ({1:N0} bytes) plus the setup script copied and verified by hash." -f $fileCount, $byteCount) -Color Green
     $script:CardState = 'firmware copied and verified; partition type not yet set to 0xEF'
 
@@ -674,7 +390,7 @@ function Initialize-FirmwareCard {
     if ($finalType -ne 0xEF) { throw ('Partition type is 0x{0:X2} after diskpart, expected 0xEF.' -f $finalType) }
     Write-DiskSnapshot -DiskNumber $diskNumber -Moment 'final'
     $unallocatedGigabytes = ($Disk.Size - $FirmwarePartitionSizeBytes) / 1GB
-    $script:CardState = ("READY: 512 MB firmware partition (type 0xEF), {0:N1} GB left empty for Omarchy" -f $unallocatedGigabytes)
+    $script:CardState = ("READY: 512 MB firmware partition (type 0xEF, firmware {0}), {1:N1} GB left empty for Omarchy" -f $FirmwareVersion, $unallocatedGigabytes)
     Write-LogLine "  Card: $($script:CardState)" -Color Green
 }
 
@@ -682,8 +398,8 @@ function Initialize-FirmwareCard {
 function Write-InstallerStick {
     <#
     .SYNOPSIS
-        Part B: copies the Omarchy installer image byte for byte onto the USB
-        stick, then reads it back and compares hashes.
+        Part B (step 9): copies the Omarchy installer image byte for byte onto
+        the USB stick, then reads it back and compares hashes.
 
     .DESCRIPTION
         The image's first 4 MiB (its partition tables) is written LAST. Until
@@ -695,9 +411,9 @@ function Write-InstallerStick {
     $diskNumber = $Disk.Number
     if ($IsoLength -ge $Disk.Size) { throw 'Stick: the image is larger than the stick.' }
 
-    Start-LogStep 9 'USB stick: erase, write the installer image, read back and verify'
+    Start-LogStep 9 "USB stick: erase, write the Omarchy $OmarchyVersion installer, read back and verify"
     Write-DiskSnapshot -DiskNumber $diskNumber -Moment 'before erase'
-    $script:StickState = 'erase started (old files may be gone; backup is on C:)'
+    $script:StickState = 'erase started (old contents may be gone)'
     Clear-DiskToEmptyMbr -DiskNumber $diskNumber -Label 'Stick'
     $script:StickState = 'erased, empty MBR table, image not written yet'
     Write-DiskSnapshot -DiskNumber $diskNumber -Moment 'after erase'
@@ -709,7 +425,7 @@ function Write-InstallerStick {
         $tookOffline = $true
         Write-LogLine '  Stick: taken offline.'
     } catch {
-        Write-LogLine "  Stick: Windows would not take it offline ($($_.Exception.Message.Trim())). Continuing; the first-chunk-last write order does not need it." -Color DarkYellow
+        Write-LogLine "  Stick: Windows would not take it offline ($("$($_.Exception.Message)".Trim())). Continuing; the first-chunk-last write order does not need it." -Color DarkYellow
     }
 
     try {
@@ -735,8 +451,7 @@ function Write-InstallerStick {
                 try { $diskStream.Write($buffer, 0, $got) }
                 catch { throw "Write failed at stick byte $written ($([Math]::Round($written / 1GB, 2)) GB): $($_.Exception.Message)" }
                 $written += $got
-                $percent = 100.0 * $written / $IsoLength
-                if ($percent -ge $nextReportPercent) {
+                if ((100.0 * $written / $IsoLength) -ge $nextReportPercent) {
                     Write-ProgressLine -Label 'write' -DoneBytes $written -TotalBytes $IsoLength -Clock $clock
                     $nextReportPercent += 5
                 }
@@ -762,7 +477,7 @@ function Write-InstallerStick {
             $script:StickState = 'image written but VERIFY FAILED: do not use; run the .bat again'
             throw 'Stick: read back hash does not match the image.'
         }
-        $script:StickState = 'READY: Omarchy 4.6.0 installer written and verified byte for byte'
+        $script:StickState = "READY: Omarchy $OmarchyVersion installer written and verified byte for byte"
         Write-LogLine "  Stick: $($script:StickState)" -Color Green
     }
     finally {
@@ -788,45 +503,67 @@ try {
     Start-LogStep 1 'Check Administrator rights'
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'Not running as Administrator. Start step3_prepare_drives.bat instead of this file.'
+        throw 'Not running as Administrator. Start one of the step3 .bat files instead of this file.'
     }
     Write-LogLine '  Running as Administrator.'
 
-    Start-LogStep 2 'Find the SD card and the USB stick'
-    $cardDisk = Find-TargetDisk -Label 'Card' -IdFragment $CardUniqueIdFragment -SizeBytes $CardSizeBytes
-    $stickDisk = Find-TargetDisk -Label 'Stick' -IdFragment $StickUniqueIdFragment -SizeBytes $StickSizeBytes
-    Write-DiskSnapshot -DiskNumber $cardDisk.Number -Moment 'at start'
-    Write-DiskSnapshot -DiskNumber $stickDisk.Number -Moment 'at start'
+    Start-LogStep 2 "Find the drive(s) for this run ($Part)"
+    if ($DoCard) {
+        $cardDisk = Find-TargetDisk -Label 'Card' -IdFragment $CardUniqueIdFragment -SizeBytes $CardSizeBytes
+        Write-DiskSnapshot -DiskNumber $cardDisk.Number -Moment 'at start'
+    } else { Write-LogLine '  Card: not part of this run, not looked up.' }
+    if ($DoStick) {
+        $stickDisk = Find-TargetDisk -Label 'Stick' -IdFragment $StickUniqueIdFragment -SizeBytes $StickSizeBytes
+        Write-DiskSnapshot -DiskNumber $stickDisk.Number -Moment 'at start'
+    } else { Write-LogLine '  Stick: not part of this run, not looked up.' }
 
-    Start-LogStep 3 "Check the stick's backup report"
-    if ($SkipStickBackupCheck) {
-        Write-LogLine '  Skipped on request (-SkipStickBackupCheck).' -Color DarkYellow
-    }
-    elseif (-not (Test-Path $StickBackupReportPath) -or -not (Select-String -Path $StickBackupReportPath -Pattern '^problems 0$' -Quiet)) {
-        throw "The stick's backup report is missing or shows problems ($StickBackupReportPath). The stick will not be erased."
-    }
-    else {
-        Write-LogBlock (Get-Content $StickBackupReportPath -TotalCount 4)
-        Write-LogLine '  Stick backup verified with zero problems.' -Color Green
+    if ($DoStick) {
+        Start-LogStep 3 "Check the stick's backup report"
+        if ($SkipStickBackupCheck) {
+            Write-LogLine '  Skipped on request (-SkipStickBackupCheck).' -Color DarkYellow
+        }
+        elseif (-not (Test-Path -LiteralPath $StickBackupReportPath) -or -not (Select-String -LiteralPath $StickBackupReportPath -Pattern '^problems 0$' -Quiet)) {
+            throw "The stick's backup report is missing or shows problems ($StickBackupReportPath). The stick will not be erased."
+        }
+        else {
+            Write-LogBlock (Get-Content -LiteralPath $StickBackupReportPath -TotalCount 4)
+            Write-LogLine '  Stick backup verified with zero problems.' -Color Green
+        }
+    } else {
+        Write-StepSkipped 3 "Check the stick's backup report" 'the stick is not part of this run'
     }
 
-    Start-LogStep 4 'Verify the downloads against their published SHA-256 values'
-    foreach ($required in @($IsoPath, $FirmwareZipPath, $SetupScriptPath)) {
-        if (-not (Test-Path $required)) { throw "Missing file: $required" }
-    }
-    $firmwareHash = (Get-FileSha256 -Path $FirmwareZipPath)
-    Write-LogLine "  Firmware zip: $firmwareHash"
-    if ($firmwareHash -ne $ExpectedFirmwareZipSha256) { throw "Firmware zip hash does not match the published $ExpectedFirmwareZipSha256." }
-    Write-LogLine '  Firmware zip matches the published SHA-256.' -Color Green
-    $isoLength = (Get-Item $IsoPath).Length
-    $isoStream = [IO.File]::OpenRead($IsoPath)
-    try { $isoHash = Get-StreamSha256 -Stream $isoStream -LengthBytes $isoLength -ProgressLabel 'hash image' } finally { $isoStream.Dispose() }
-    Write-LogLine "  Installer image: $isoHash"
-    if ($isoHash -ne $ExpectedIsoSha256) { throw "Installer image hash does not match the published $ExpectedIsoSha256." }
-    Write-LogLine '  Installer image matches the published SHA-256.' -Color Green
+    Start-LogStep 4 'Verify the files this run writes against their verified SHA-256 values'
+    if (-not (Test-Path -LiteralPath $SetupScriptPath)) { throw "Missing file: $SetupScriptPath" }
+    if ($DoCard) {
+        if (-not (Test-Path -LiteralPath $FirmwareZipPath)) { throw "Missing firmware zip: $FirmwareZipPath (run step 1)." }
+        $firmwareHash = Get-FileSha256 -Path $FirmwareZipPath
+        Write-LogLine "  Firmware zip $FirmwareVersion`: $firmwareHash"
+        if ($firmwareHash -ne $ExpectedFirmwareZipSha256) { throw "Firmware zip hash does not match the expected $ExpectedFirmwareZipSha256." }
+        Write-LogLine '  Firmware zip matches.' -Color Green
+    } else { Write-LogLine '  Firmware zip: not needed for this run.' }
+    if ($DoStick) {
+        if (-not (Test-Path -LiteralPath $IsoPath)) { throw "Missing installer image: $IsoPath (run step 1)." }
+        $isoLength = (Get-Item -LiteralPath $IsoPath).Length
+        $isoHash = Get-FileSha256 -Path $IsoPath -ProgressLabel 'hash image'
+        Write-LogLine "  Installer image $OmarchyVersion`: $isoHash"
+        if ($isoHash -ne $ExpectedIsoSha256) { throw "Installer image hash does not match the expected $ExpectedIsoSha256." }
+        Write-LogLine '  Installer image matches.' -Color Green
+    } else { Write-LogLine '  Installer image: not needed for this run.' }
 
-    Initialize-FirmwareCard -Disk $cardDisk
-    Write-InstallerStick -Disk $stickDisk -IsoLength $isoLength -IsoHash $isoHash
+    if ($DoCard) {
+        Initialize-FirmwareCard -Disk $cardDisk
+    } else {
+        foreach ($skipped in @(@(5, 'SD card: erase to an empty MBR table'), @(6, 'SD card: create and format the firmware partition'),
+                               @(7, 'SD card: unpack the UEFI firmware and setup script'), @(8, 'SD card: set the partition type to EFI (0xEF)'))) {
+            Write-StepSkipped $skipped[0] $skipped[1] 'the SD card is not part of this run'
+        }
+    }
+    if ($DoStick) {
+        Write-InstallerStick -Disk $stickDisk -IsoLength $isoLength -IsoHash $isoHash
+    } else {
+        Write-StepSkipped 9 'USB stick: write the installer' 'the USB stick is not part of this run'
+    }
 
     $exitCode = 0
 }
@@ -837,14 +574,15 @@ finally {
     if ($script:StepClock) { Write-LogLine ("    (step took {0:N1} s)" -f $script:StepClock.Elapsed.TotalSeconds) -Color DarkGray }
     Write-LogLine ''
     Write-LogLine '================ SUMMARY ================' -Color Cyan
-    Write-LogLine ("Result: {0}" -f $(if ($exitCode -eq 0) { 'ALL DONE, both drives ready for the Raspberry Pi 4' } else { 'FAILED, see the ERROR section above' })) -Color $(if ($exitCode -eq 0) { 'Green' } else { 'Red' })
+    $doneText = switch ($Part) { 'Card' { 'ALL DONE, SD card ready for the Raspberry Pi 4' } 'Stick' { 'ALL DONE, USB installer ready' } default { 'ALL DONE, both drives ready for the Raspberry Pi 4' } }
+    Write-LogLine ("Result: {0}" -f $(if ($exitCode -eq 0) { $doneText } else { 'FAILED, see the ERROR section above' })) -Color $(if ($exitCode -eq 0) { 'Green' } else { 'Red' })
     Write-LogLine "SD card:   $($script:CardState)"
     Write-LogLine "USB stick: $($script:StickState)"
     Write-LogLine ("Total time: {0:mm\:ss}" -f $RunClock.Elapsed)
     Write-LogLine "Log file: $LogPath"
     if ($TranscriptStarted) { Write-LogLine "Terminal copy: $TerminalLogPath" }
     Write-LogLine 'This window closes in 60 seconds.'
-    if ($TranscriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
+    Stop-RunLogging
 }
 
 # Keep the window up long enough to read the result, without waiting on a key.

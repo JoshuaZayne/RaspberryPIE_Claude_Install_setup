@@ -182,23 +182,33 @@ running a 1B local model and VS Code added after the install.
 A Pi 4 cannot boot Omarchy's ARM installer directly, so the SD card gets the Pi 4 UEFI
 firmware and the installer goes on a USB stick. A Windows script prepares both.
 
-| Step | Where | What |
-|------|-------|------|
-| 1 | Windows | Download and verify the Omarchy 4.6.0 ARM ISO and the pftf/RPi4 v1.53 firmware |
-| 2 | Windows | Back up the USB stick (`omarchy-pi4/step2_verify_backup.py` checks every file) |
-| 3 | Windows | Double click `omarchy-pi4/step3_prepare_drives.bat` (prepares card and stick) |
-| 4 | Pi | Firmware menu: Devicetree mode, RAM limit off, boot the stick |
-| 5 | Pi | Omarchy installer: **Free space install** onto the SD card |
-| 6 | Pi | `sudo mount /dev/mmcblk0p1 /mnt && bash /mnt/step6_pi_setup.sh` (Ollama, `llama3.2:1b`, VS Code) |
+| Step | Where | How | What |
+|------|-------|-----|------|
+| 1 | Windows | Double click `omarchy-pi4/step1_download_and_verify.bat` | Finds, downloads and verifies (SHA-256 and GPG) the newest stable Omarchy ARM ISO and pftf/RPi4 firmware |
+| 2 | Windows | One command | Back up the USB stick (`omarchy-pi4/step2_verify_backup.py` checks every file) |
+| 3 | Windows | Double click `step3_prepare_drives.bat` (both), `step3a_prepare_sd_card.bat` (card only) or `step3b_prepare_usb_installer.bat` (stick only) | Card gets the firmware, stick gets the installer |
+| 4 | Pi | By hand | Both drives in the Pi at once; firmware menu: Devicetree mode, RAM limit off, boot the stick |
+| 5 | Pi | By hand | Omarchy installer: **Free space install** onto the SD card, then remove the stick |
+| 6 | Pi | Typed in a Pi terminal | `sudo mount /dev/mmcblk0p1 /mnt && bash /mnt/step6_pi_setup.sh` (Ollama, `llama3.2:1b`, VS Code) |
 
-Full walkthrough, app compatibility table and sources: [`omarchy-pi4/GUIDE.md`](omarchy-pi4/GUIDE.md).
+Steps 4 and 5 have no script: they happen in the Pi's firmware menu and in Omarchy's own
+installer, before Linux runs on the Pi. Step 6 runs on the Pi, not on Windows.
+
+Full walkthrough (what goes in which port, what each screen looks like, troubleshooting),
+app compatibility table and sources: [`omarchy-pi4/GUIDE.md`](omarchy-pi4/GUIDE.md).
 
 ```
 omarchy-pi4/
-├── GUIDE.md                  # Step by step guide and what runs on a Pi 4
-├── step2_verify_backup.py    # Step 2: hash checks a backup before a drive is erased
-├── step3_prepare_drives.bat  # Step 3: double click, asks for Administrator, runs the .ps1
-├── step3_prepare_drives.ps1  # Step 3: prepares the SD card (firmware) and USB stick (installer)
-├── step6_pi_setup.sh         # Step 6: run once on the Pi, Ollama, a 1B model, VS Code
-└── logs/                     # Per step 3 run: .log, .terminal.log, .code/ snapshot (git ignored)
+├── GUIDE.md                          # Step by step guide and what runs on a Pi 4
+├── shared_functions.ps1              # Logging, code snapshots, time limited programs, hashing (steps 1 and 3)
+├── step1_download_and_verify.bat     # Step 1: double click, no Administrator needed
+├── step1_download_and_verify.ps1     # Step 1: newest stable Omarchy + firmware, verified, downloads/manifest.json
+├── step2_verify_backup.py            # Step 2: hash checks a backup before a drive is erased
+├── step3_prepare_drives.bat          # Step 3: double click, both drives
+├── step3a_prepare_sd_card.bat        # Step 3a: SD card only
+├── step3b_prepare_usb_installer.bat  # Step 3b: USB stick only
+├── step3_prepare_drives.ps1          # Step 3 worker (-Part Card|Stick|Both)
+├── step6_pi_setup.sh                 # Step 6: run once on the Pi, Ollama, a 1B model, VS Code
+├── downloads/                        # Step 1 output: images, firmware, manifest.json (git ignored)
+└── logs/                             # Per run of steps 1 and 3: .log, .terminal.log, .code/ snapshot (git ignored)
 ```
