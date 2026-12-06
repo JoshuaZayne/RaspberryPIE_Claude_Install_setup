@@ -18,7 +18,7 @@
     itself from the card.
 
     Must run as Administrator (raw disk writes need it). Start it with
-    Write-OmarchyCard.bat, which asks for elevation by itself.
+    step3_prepare_drives.bat, which asks for elevation by itself.
 
     Safety rules this script follows:
       1. Each drive is found by its exact Windows device ID AND exact size in
@@ -33,9 +33,10 @@
       6. Every step is time limited and the run never asks a question;
          double clicking the .bat file is the go ahead.
 
-    Logging: every run writes omarchy_pi_prepare_<date>_<time>.log beside
-    this script, with numbered steps and their timings, the full disk layout
-    before and after each change, every storage command before it runs, each
+    Logging: every run writes logs\omarchy_pi_prepare_<date>_<time>.log, in
+    the logs folder beside this script (diskpart's commands and output go
+    there too). It records numbered steps and their timings, the full disk
+    layout before and after each change, every storage command before it runs, each
     firmware file with its size and hash, write and read speeds with time
     remaining, full error details (type, script line, stack, inner errors),
     and a closing summary of the exact state each drive was left in.
@@ -67,7 +68,7 @@ param(
     [string]$StickUniqueIdFragment = '07038A0CB63A9934',
     # The installer stick's exact size in bytes.
     [long]$StickSizeBytes = 15510536192,
-    # The verify_backup.py report for the stick's backup; must say "problems 0".
+    # The step2_verify_backup.py report for the stick's backup; must say "problems 0".
     [string]$StickBackupReportPath = 'C:\Users\ohjos\Archive\PNY_16GB_USB_backup_2026-12-06_023004.verify_report.txt',
     # Only for a stick that holds nothing worth keeping: skip the backup gate.
     [switch]$SkipStickBackupCheck
@@ -119,7 +120,7 @@ $ExpectedFirmwareZipSha256 = 'CA9973E2A7A546B3DF871CFB7382E656829114B6DFA424F40D
 
 # The first boot setup script (Ollama, a 1B model, VS Code), copied onto the
 # card's firmware partition so the Pi can reach it after Omarchy installs.
-$SetupScriptPath = Join-Path $PSScriptRoot 'omarchy_pi_setup.sh'
+$SetupScriptPath = Join-Path $PSScriptRoot 'step6_pi_setup.sh'
 
 # Firmware partition size. The firmware is about 6 MB; 512 MB leaves room
 # and matches what Raspberry Pi OS uses for its own boot partition.
@@ -130,7 +131,18 @@ $WholeRunTimeLimit = [TimeSpan]::FromMinutes(60)
 $TotalSteps = 9
 
 $Timestamp = Get-Date -Format 'yyyy-MM-dd_HHmmss'
-$LogPath = Join-Path $PSScriptRoot "omarchy_pi_prepare_$Timestamp.log"
+# Every log goes in its own folder, omarchy-pi4\logs, created if missing.
+$LogFolder = Join-Path $PSScriptRoot 'logs'
+New-Item -ItemType Directory -Force $LogFolder | Out-Null
+$LogPath = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.log"
+
+# A second log that is a word for word copy of everything the window shows,
+# including any PowerShell error or warning text that does not pass through
+# Write-LogLine. PowerShell's transcript feature writes it as the run goes.
+$TerminalLogPath = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.terminal.log"
+$TranscriptStarted = $false
+try { Start-Transcript -Path $TerminalLogPath -IncludeInvocationHeader | Out-Null; $TranscriptStarted = $true }
+catch { Write-Host "Note: could not start the terminal transcript: $($_.Exception.Message)" }
 $RunClock = [Diagnostics.Stopwatch]::StartNew()
 
 # What each drive looks like right now, in plain words. Updated as the run
@@ -274,18 +286,10 @@ function Write-RunHeader {
     #>
     Write-LogLine "Omarchy Pi 4 drive preparation, run $Timestamp"
     Write-LogLine "  Log file: $LogPath"
+    Write-LogLine ("  Terminal copy: {0}" -f $(if ($TranscriptStarted) { $TerminalLogPath } else { 'NOT recording (transcript failed to start)' }))
     Write-LogLine "  Script: $PSCommandPath"
-    $commitText = 'unknown'
-    try {
-        $gitProcess = New-Object Diagnostics.Process
-        $gitProcess.StartInfo.FileName = 'git'
-        $gitProcess.StartInfo.Arguments = "-C `"$PSScriptRoot`" log -1 --format=%h_%cd --date=iso"
-        $gitProcess.StartInfo.UseShellExecute = $false
-        $gitProcess.StartInfo.RedirectStandardOutput = $true
-        $gitProcess.StartInfo.CreateNoWindow = $true
-        [void]$gitProcess.Start()
-        if ($gitProcess.WaitForExit(10000)) { $commitText = $gitProcess.StandardOutput.ReadToEnd().Trim() } else { $gitProcess.Kill() }
-    } catch { }
+    $gitResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "-C `"$PSScriptRoot`" log -1 --format=%h_%cd --date=iso" -TimeLimitSeconds 10
+    $commitText = if ($gitResult.ExitCode -eq 0 -and $gitResult.Output.Trim()) { $gitResult.Output.Trim() } else { 'unknown (not in a git checkout, or git not found)' }
     Write-LogLine "  Script git commit: $commitText"
     Write-LogLine ("  Machine: {0}, Windows {1}, PowerShell {2}" -f $env:COMPUTERNAME, [Environment]::OSVersion.Version, $PSVersionTable.PSVersion)
     Write-LogLine ("  Account: {0}\{1}" -f $env:USERDOMAIN, $env:USERNAME)
@@ -300,6 +304,109 @@ function Write-RunHeader {
     }
     Write-LogLine ("  Parameters: card id '{0}' size {1:N0}; stick id '{2}' size {3:N0}; skip backup check {4}" -f `
         $CardUniqueIdFragment, $CardSizeBytes, $StickUniqueIdFragment, $StickSizeBytes, [bool]$SkipStickBackupCheck)
+    Save-CodeSnapshot
+}
+
+
+function Invoke-ProgramWithTimeLimit {
+    <#
+    .SYNOPSIS
+        Runs a program with a hard time limit and returns its standard output,
+        standard error and exit code, without letting either reach the window.
+
+    .DESCRIPTION
+        Both output streams are read in the background while the program
+        runs, so a program printing a lot (such as a long git diff) can never
+        fill its pipe and hang. A program still running at the limit is
+        stopped. Exit code -1 means it could not start or was stopped.
+    #>
+    param([string]$FilePath, [string]$Arguments, [int]$TimeLimitSeconds = 20)
+    $result = @{ Output = ''; Error = ''; ExitCode = -1 }
+    try {
+        $process = New-Object Diagnostics.Process
+        $process.StartInfo.FileName = $FilePath
+        $process.StartInfo.Arguments = $Arguments
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.CreateNoWindow = $true
+        [void]$process.Start()
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        if ($process.WaitForExit($TimeLimitSeconds * 1000)) {
+            $result.Output = $outputTask.Result
+            $result.Error = $errorTask.Result
+            $result.ExitCode = $process.ExitCode
+        } else {
+            $process.Kill()
+            $result.Error = "stopped after $TimeLimitSeconds seconds"
+        }
+    } catch { $result.Error = $_.Exception.Message }
+    return $result
+}
+
+
+function Save-CodeSnapshot {
+    <#
+    .SYNOPSIS
+        Saves an exact copy of every step script beside this run's log and
+        logs what changed in the code since the previous run.
+
+    .DESCRIPTION
+        Each run gets a folder logs\omarchy_pi_prepare_<date>_<time>.code
+        holding the .ps1, .bat, .sh and .py exactly as they were when the run
+        started. The log then shows:
+          1. each file's size and SHA-256, so two runs can be compared at a
+             glance;
+          2. any uncommitted git changes in the step scripts (git status);
+          3. a line by line diff of every file that differs from the copy
+             saved by the previous run, so the log records what was changed
+             between one attempt and the next.
+    #>
+    $codeFileNames = @('step3_prepare_drives.ps1', 'step3_prepare_drives.bat', 'step6_pi_setup.sh', 'step2_verify_backup.py')
+    $snapshotFolder = Join-Path $LogFolder "omarchy_pi_prepare_$Timestamp.code"
+    New-Item -ItemType Directory -Force $snapshotFolder | Out-Null
+    Write-LogLine "  Code snapshot: $snapshotFolder"
+    foreach ($fileName in $codeFileNames) {
+        $sourcePath = Join-Path $PSScriptRoot $fileName
+        if (-not (Test-Path -LiteralPath $sourcePath)) { Write-LogBlock @("$fileName  (NOT FOUND)"); continue }
+        Copy-Item -LiteralPath $sourcePath -Destination $snapshotFolder -Force
+        $item = Get-Item -LiteralPath $sourcePath
+        $hash = (Get-FileSha256 -Path $sourcePath)
+        Write-LogBlock @(("{0,-26} {1,8:N0} bytes  sha256 {2}" -f $fileName, $item.Length, $hash))
+    }
+
+    $statusResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "-C `"$PSScriptRoot`" status --porcelain -- ." -TimeLimitSeconds 15
+    if ($statusResult.ExitCode -eq 0) {
+        $changedLines = @($statusResult.Output -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch 'logs/' })
+        if ($changedLines.Count -eq 0) { Write-LogLine '  Git: step scripts match the commit above (no uncommitted changes).' }
+        else { Write-LogLine '  Git: uncommitted changes in this folder:'; Write-LogBlock $changedLines }
+    } else {
+        Write-LogLine "  Git: status not available ($($statusResult.Error.Trim()))"
+    }
+
+    # The newest earlier snapshot folder is the previous run's code.
+    $previousFolder = Get-ChildItem -LiteralPath $LogFolder -Directory -Filter 'omarchy_pi_prepare_*.code' |
+        Where-Object { $_.FullName -ne $snapshotFolder } | Sort-Object Name | Select-Object -Last 1
+    if (-not $previousFolder) { Write-LogLine '  Code changes since previous run: none to compare (first run with a code snapshot).'; return }
+    Write-LogLine "  Code changes since previous run ($($previousFolder.Name)):"
+    $anyChange = $false
+    foreach ($fileName in $codeFileNames) {
+        $oldPath = Join-Path $previousFolder.FullName $fileName
+        $newPath = Join-Path $snapshotFolder $fileName
+        if (-not (Test-Path -LiteralPath $newPath)) { continue }
+        if (-not (Test-Path -LiteralPath $oldPath)) { Write-LogBlock @("$fileName  (new since the previous run)"); $anyChange = $true; continue }
+        if ((Get-FileSha256 -Path $oldPath) -eq (Get-FileSha256 -Path $newPath)) { continue }
+        $anyChange = $true
+        $diffResult = Invoke-ProgramWithTimeLimit -FilePath 'git' -Arguments "diff --no-index --no-color -U2 `"$oldPath`" `"$newPath`"" -TimeLimitSeconds 20
+        if ($diffResult.Output) {
+            Write-LogLine "    ---- $fileName changed:"
+            foreach ($diffLine in ($diffResult.Output -split "`r?`n")) { Write-LogLine "    | $diffLine" -Color DarkGray }
+        } else {
+            Write-LogBlock @("$fileName changed (git diff unavailable: $($diffResult.Error.Trim())); compare the two .code folders")
+        }
+    }
+    if (-not $anyChange) { Write-LogBlock @('no code changes') }
 }
 
 
@@ -357,6 +464,22 @@ function Get-StreamSha256 {
 }
 
 
+function Get-FileSha256 {
+    <#
+    .SYNOPSIS
+        Returns a file's SHA-256 as upper case hex, using .NET directly.
+
+    .DESCRIPTION
+        Used instead of Get-FileHash so the script needs no particular
+        PowerShell module to be loadable (a Windows PowerShell started from
+        PowerShell 7 can fail to find Get-FileHash).
+    #>
+    param([string]$Path)
+    $stream = [IO.File]::OpenRead($Path)
+    try { return Get-StreamSha256 -Stream $stream -LengthBytes $stream.Length } finally { $stream.Dispose() }
+}
+
+
 function Write-ProgressLine {
     <#
     .SYNOPSIS
@@ -408,7 +531,7 @@ function Invoke-DiskpartScript {
         firmware's instructions require for booting.
     #>
     param([string[]]$Commands)
-    $scriptFile = Join-Path $env:TEMP "omarchy_diskpart_$Timestamp.txt"
+    $scriptFile = Join-Path $LogFolder "omarchy_diskpart_$Timestamp.txt"
     Set-Content -Path $scriptFile -Value $Commands -Encoding ASCII
     Write-RunCommand ("diskpart /s with: " + ($Commands -join ' ; '))
     $process = Start-Process -FilePath diskpart.exe -ArgumentList "/s `"$scriptFile`"" -NoNewWindow -PassThru -RedirectStandardOutput "$scriptFile.out"
@@ -508,22 +631,27 @@ function Initialize-FirmwareCard {
             Assert-WithinTimeLimit
             $destination = Join-Path $driveRoot $entry.FullName
             if ($entry.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force $destination | Out-Null; continue }
-            New-Item -ItemType Directory -Force (Split-Path $destination) | Out-Null
+            # Create the file's folder only if it is missing. For files at the
+            # top of the zip the folder is the drive root (G:\), and asking
+            # New-Item to create a drive root fails with "The path is not of a
+            # legal form" (the 2026-12-06 03:19 run stopped here).
+            $parentFolder = Split-Path $destination
+            if (-not (Test-Path -LiteralPath $parentFolder)) { New-Item -ItemType Directory -Force $parentFolder | Out-Null }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
             $entryStream = $entry.Open()
             try { $zipHash = Get-StreamSha256 -Stream $entryStream -LengthBytes $entry.Length } finally { $entryStream.Dispose() }
-            $cardHash = (Get-FileHash -Algorithm SHA256 $destination).Hash
+            $cardHash = (Get-FileSha256 -Path $destination)
             if ($zipHash -ne $cardHash) { throw "Firmware file $($entry.FullName) did not copy correctly (zip $zipHash, card $cardHash)." }
             Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f $entry.FullName, $entry.Length, $cardHash.Substring(0, 16)))
             $fileCount++
             $byteCount += $entry.Length
         }
     } finally { $zip.Dispose() }
-    $setupDestination = Join-Path $driveRoot 'omarchy_pi_setup.sh'
+    $setupDestination = Join-Path $driveRoot 'step6_pi_setup.sh'
     Copy-Item -Path $SetupScriptPath -Destination $setupDestination -Force
-    $setupHash = (Get-FileHash $SetupScriptPath).Hash
-    if ($setupHash -ne (Get-FileHash $setupDestination).Hash) { throw 'Setup script did not copy correctly.' }
-    Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f 'omarchy_pi_setup.sh', (Get-Item $setupDestination).Length, $setupHash.Substring(0, 16)))
+    $setupHash = (Get-FileSha256 -Path $SetupScriptPath)
+    if ($setupHash -ne (Get-FileSha256 -Path $setupDestination)) { throw 'Setup script did not copy correctly.' }
+    Write-LogBlock @(("OK  {0,-40} {1,10:N0} bytes  sha256 {2}" -f 'step6_pi_setup.sh', (Get-Item $setupDestination).Length, $setupHash.Substring(0, 16)))
     Write-LogLine ("  Card: {0} firmware files ({1:N0} bytes) plus the setup script copied and verified by hash." -f $fileCount, $byteCount) -Color Green
     $script:CardState = 'firmware copied and verified; partition type not yet set to 0xEF'
 
@@ -649,7 +777,7 @@ try {
     Start-LogStep 1 'Check Administrator rights'
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'Not running as Administrator. Start Write-OmarchyCard.bat instead of this file.'
+        throw 'Not running as Administrator. Start step3_prepare_drives.bat instead of this file.'
     }
     Write-LogLine '  Running as Administrator.'
 
@@ -675,7 +803,7 @@ try {
     foreach ($required in @($IsoPath, $FirmwareZipPath, $SetupScriptPath)) {
         if (-not (Test-Path $required)) { throw "Missing file: $required" }
     }
-    $firmwareHash = (Get-FileHash -Algorithm SHA256 $FirmwareZipPath).Hash
+    $firmwareHash = (Get-FileSha256 -Path $FirmwareZipPath)
     Write-LogLine "  Firmware zip: $firmwareHash"
     if ($firmwareHash -ne $ExpectedFirmwareZipSha256) { throw "Firmware zip hash does not match the published $ExpectedFirmwareZipSha256." }
     Write-LogLine '  Firmware zip matches the published SHA-256.' -Color Green
@@ -703,6 +831,9 @@ finally {
     Write-LogLine "USB stick: $($script:StickState)"
     Write-LogLine ("Total time: {0:mm\:ss}" -f $RunClock.Elapsed)
     Write-LogLine "Log file: $LogPath"
+    if ($TranscriptStarted) { Write-LogLine "Terminal copy: $TerminalLogPath" }
+    Write-LogLine 'This window closes in 60 seconds.'
+    if ($TranscriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
 }
 
 # Keep the window up long enough to read the result, without waiting on a key.

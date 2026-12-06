@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# omarchy_pi_setup.sh
+# step6_pi_setup.sh
 #
 # Run this ONCE on the Raspberry Pi 4, after Omarchy is installed and you are
 # logged in to the desktop. It installs:
@@ -17,11 +17,12 @@
 # How to start it (from a terminal on the Pi, Super + Enter opens one):
 #
 #   sudo mount /dev/mmcblk0p1 /mnt
-#   bash /mnt/omarchy_pi_setup.sh
+#   bash /mnt/step6_pi_setup.sh
 #
 # /dev/mmcblk0p1 is the small firmware partition on the SD card, where this
 # file was copied. Every step has a time limit, so nothing can hang forever,
-# and a log with the date and time in its name is written to your home folder.
+# and a log with the date and time in its name is written to its own folder,
+# ~/omarchy-pi4-logs.
 # =============================================================================
 
 set -u
@@ -29,7 +30,10 @@ set -u
 # The model to download. Swap for gemma3:1b or qwen2.5:0.5b to try others.
 MODEL_NAME="llama3.2:1b"
 
-LOG_FILE="$HOME/omarchy_pi_setup_$(date +%Y-%m-%d_%H%M%S).log"
+# Every log goes in its own folder, created if missing.
+LOG_FOLDER="$HOME/omarchy-pi4-logs"
+mkdir -p "$LOG_FOLDER"
+LOG_FILE="$LOG_FOLDER/omarchy_pi_setup_$(date +%Y-%m-%d_%H%M%S).log"
 # Send everything printed below to both the screen and the log file.
 exec > >(tee -a "$LOG_FILE") 2>&1
 

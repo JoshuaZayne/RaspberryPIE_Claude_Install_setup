@@ -6,7 +6,7 @@ writes every mismatch or missing file to a report. Exits with code 0 only if
 every single source file has an identical copy in the backup, so a script can
 refuse to erase the source unless this passes.
 
-Usage:  python -I verify_backup.py <source folder> <backup folder> <report file>
+Usage:  python -I step2_verify_backup.py <source folder> <backup folder> <report file>
 """
 import hashlib
 import os

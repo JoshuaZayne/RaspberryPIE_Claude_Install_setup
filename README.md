@@ -185,19 +185,20 @@ firmware and the installer goes on a USB stick. A Windows script prepares both.
 | Step | Where | What |
 |------|-------|------|
 | 1 | Windows | Download and verify the Omarchy 4.6.0 ARM ISO and the pftf/RPi4 v1.53 firmware |
-| 2 | Windows | Back up the USB stick (`omarchy-pi4/verify_backup.py` checks every file) |
-| 3 | Windows | Double click `omarchy-pi4/Write-OmarchyCard.bat` (prepares card and stick) |
+| 2 | Windows | Back up the USB stick (`omarchy-pi4/step2_verify_backup.py` checks every file) |
+| 3 | Windows | Double click `omarchy-pi4/step3_prepare_drives.bat` (prepares card and stick) |
 | 4 | Pi | Firmware menu: Devicetree mode, RAM limit off, boot the stick |
 | 5 | Pi | Omarchy installer: **Free space install** onto the SD card |
-| 6 | Pi | `sudo mount /dev/mmcblk0p1 /mnt && bash /mnt/omarchy_pi_setup.sh` (Ollama, `llama3.2:1b`, VS Code) |
+| 6 | Pi | `sudo mount /dev/mmcblk0p1 /mnt && bash /mnt/step6_pi_setup.sh` (Ollama, `llama3.2:1b`, VS Code) |
 
 Full walkthrough, app compatibility table and sources: [`omarchy-pi4/GUIDE.md`](omarchy-pi4/GUIDE.md).
 
 ```
 omarchy-pi4/
-├── GUIDE.md                # Step by step guide and what runs on a Pi 4
-├── Write-OmarchyCard.bat   # Double click: asks for Administrator, runs the .ps1
-├── Write-OmarchyCard.ps1   # Prepares the SD card (firmware) and USB stick (installer)
-├── omarchy_pi_setup.sh     # Run once on the Pi: Ollama, a 1B model, VS Code
-└── verify_backup.py        # Hash checks a backup before a drive is erased
+├── GUIDE.md                  # Step by step guide and what runs on a Pi 4
+├── step2_verify_backup.py    # Step 2: hash checks a backup before a drive is erased
+├── step3_prepare_drives.bat  # Step 3: double click, asks for Administrator, runs the .ps1
+├── step3_prepare_drives.ps1  # Step 3: prepares the SD card (firmware) and USB stick (installer)
+├── step6_pi_setup.sh         # Step 6: run once on the Pi, Ollama, a 1B model, VS Code
+└── logs/                     # Per step 3 run: .log, .terminal.log, .code/ snapshot (git ignored)
 ```

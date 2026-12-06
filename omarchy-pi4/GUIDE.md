@@ -52,21 +52,21 @@ The stick is erased. If it holds anything, copy it off and check the copy:
 
 ```powershell
 robocopy H:\ C:\Users\<you>\Archive\stick_backup_<date> /E /COPY:DAT /DCOPY:DAT /R:2 /W:2
-python -I omarchy-pi4\verify_backup.py H:\ C:\Users\<you>\Archive\stick_backup_<date> C:\Users\<you>\Archive\stick_backup_<date>.verify_report.txt
+python -I omarchy-pi4\step2_verify_backup.py H:\ C:\Users\<you>\Archive\stick_backup_<date> C:\Users\<you>\Archive\stick_backup_<date>.verify_report.txt
 ```
 
-`verify_backup.py` hashes every file on both sides and exits 0 only if every file
+`step2_verify_backup.py` hashes every file on both sides and exits 0 only if every file
 matches. The prepare script refuses to erase the stick unless that report says
 `problems 0` (or you pass `-SkipStickBackupCheck` for a stick with nothing on it).
 
 ## Step 3: prepare the card and the stick (Windows)
 
 1. Find each drive's ID and exact size: `Get-Disk | Format-List Number,FriendlyName,UniqueId,Size`.
-2. The defaults in `Write-OmarchyCard.ps1` are the 2026-12-06 drives. For others, run
+2. The defaults in `step3_prepare_drives.ps1` are the 2026-12-06 drives. For others, run
    it from an Administrator PowerShell with
    `-CardUniqueIdFragment`, `-CardSizeBytes`, `-StickUniqueIdFragment`,
    `-StickSizeBytes` and `-StickBackupReportPath`.
-3. With the defaults, double click `Write-OmarchyCard.bat` and accept the
+3. With the defaults, double click `step3_prepare_drives.bat` and accept the
    Administrator prompt.
 
 What it does:
@@ -75,11 +75,19 @@ What it does:
 2. Checks both downloads against their published SHA-256 values.
 3. SD card: erases it, makes an MBR table with one 512 MB FAT32 partition (type
    0xEF, as the firmware's Readme requires), unpacks the firmware onto it, copies
-   `omarchy_pi_setup.sh` there, verifies every file by hash, and leaves the rest of
+   `step6_pi_setup.sh` there, verifies every file by hash, and leaves the rest of
    the card EMPTY.
 4. USB stick: erases it and writes the installer image byte for byte, then reads it
    back and compares hashes.
-5. Writes a log named `omarchy_pi_prepare_<date>_<time>.log` beside the script.
+5. Writes three things per run into `omarchy-pi4/logs/`, all named
+   `omarchy_pi_prepare_<date>_<time>`:
+   1. `.log`: numbered steps with timings, disk layouts before and after each
+      change, every command, each firmware file's hash, speeds, full error details,
+      and a summary of the state each drive was left in.
+   2. `.terminal.log`: a word for word copy of everything the window showed.
+   3. `.code/`: an exact copy of every step script as it was for that run. The
+      `.log` lists each script's SHA-256, any uncommitted git changes, and a line by
+      line diff of what changed in the code since the previous run.
 
 ## Step 4: first boot and firmware settings (Pi)
 
@@ -113,14 +121,14 @@ Open a terminal (Super + Enter) and run:
 
 ```bash
 sudo mount /dev/mmcblk0p1 /mnt
-bash /mnt/omarchy_pi_setup.sh
+bash /mnt/step6_pi_setup.sh
 ```
 
 It installs Ollama with Omarchy's own package (the same as Install, AI, CLI, Ollama in
 the Omarchy menu), falling back to Ollama's official installer, pulls `llama3.2:1b`
 (about 1.3 GB), runs a one line test, and installs VS Code with Omarchy's
 `omarchy-install-editor-vscode`. Every step is time limited and logged to
-`~/omarchy_pi_setup_<date>_<time>.log`. Chat with the model: `ollama run llama3.2:1b`.
+`~/omarchy-pi4-logs/omarchy_pi_setup_<date>_<time>.log`. Chat with the model: `ollama run llama3.2:1b`.
 
 ## What will and will not run on a Pi 4
 
