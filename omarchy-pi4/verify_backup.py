@@ -34,7 +34,13 @@ def main():
     checked_count = 0
     checked_bytes = 0
     problems = []
-    for folder_path, folder_names, file_names in os.walk(source_root):
+    # os.walk silently skips a folder it cannot open, which would let its
+    # files go unchecked yet still pass. Record every such folder as a
+    # problem instead, so an unreadable folder always fails the check.
+    def record_unreadable_folder(error):
+        problems.append(f"UNREADABLE FOLDER  {getattr(error, 'filename', '?')}  ({error})")
+
+    for folder_path, folder_names, file_names in os.walk(source_root, onerror=record_unreadable_folder):
         folder_names[:] = [name for name in folder_names if name not in skipped_folder_names]
         for file_name in file_names:
             source_path = os.path.join(folder_path, file_name)
